@@ -7,15 +7,17 @@
 #  *******************************************************************************
 
 import logging
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from jsonbender import bend
 from pretend import stub
 
+from otterdog.models.github_organization import _resolve_ruleset_status_check_apps
 from otterdog.models.organization_ruleset import OrganizationRuleset
 from otterdog.models.repo_ruleset import RepositoryRuleset
-from otterdog.models.ruleset import Ruleset
+from otterdog.models.ruleset import Ruleset, StatusCheckSettings
+from otterdog.providers.github import GitHubProvider
 from otterdog.utils import Change
 
 
@@ -497,3 +499,111 @@ class TestRuleset:
         result = bend(mapping, data)
 
         assert result["required_copilot_review"] is not None
+
+
+@pytest.mark.parametrize("ruleset_type", [RepositoryRuleset, OrganizationRuleset])
+async def test_ruleset_status_check_app_roundtrip(ruleset_type):
+    provider = GitHubProvider(None)
+    apps = {"github-actions": (15368, "actions-node"), "third-party": (456, "third-party-node")}
+    get_app_ids = AsyncMock(side_effect=apps.__getitem__)
+    get_app_slug = AsyncMock(side_effect={15368: "github-actions", 98765: None}.__getitem__)
+    provider.rest_api = stub(app=stub(get_app_ids=get_app_ids, get_app_slug=get_app_slug))
+    configured = {
+        "do_not_enforce_on_create": False,
+        "strict": False,
+        "status_checks": [
+            "github-actions:Check Known Good Matches with Bazel",
+            "github-actions:Pipeline / Status",
+            "github-actions:copyright-check",
+            "third-party:check:with:colons",
+            "98765:unknown-app-check",
+            "unbound-check",
+        ],
+    }
+    expected = StatusCheckSettings.from_model_data(configured)
+    parameters = await StatusCheckSettings.dict_to_provider_data("test-org", configured, provider)
+    assert parameters["required_status_checks"] == [
+        {"integration_id": 15368, "context": "Check Known Good Matches with Bazel"},
+        {"integration_id": 15368, "context": "Pipeline / Status"},
+        {"integration_id": 15368, "context": "copyright-check"},
+        {"integration_id": 456, "context": "check:with:colons"},
+        {"integration_id": 98765, "context": "unknown-app-check"},
+        {"context": "unbound-check"},
+    ]
+    assert get_app_ids.await_count == 2
+    get_app_ids.assert_any_await("github-actions")
+    get_app_ids.assert_any_await("third-party")
+
+    raw_ruleset = {
+        "id": 123,
+        "name": "Default branch review",
+        "enforcement": "active",
+        "target": "branch",
+        "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+        "bypass_actors": [],
+        "rules": [{"type": "required_status_checks", "parameters": parameters}],
+    }
+    # The installations endpoint does not list the built-in Actions app.
+    await _resolve_ruleset_status_check_apps(raw_ruleset, {"456": "third-party"}, provider)
+    live = ruleset_type.from_provider_data("test-org", raw_ruleset)
+    assert live.required_status_checks.status_checks == configured["status_checks"]
+    assert expected.get_difference_from(live.required_status_checks) is None
+
+    # A subsequent write of the imported model must preserve app bindings.
+    get_app_ids.reset_mock()
+    imported = {**configured, "status_checks": live.required_status_checks.status_checks}
+    result = await StatusCheckSettings.dict_to_provider_data("test-org", imported, provider)
+    assert result["required_status_checks"] == [
+        {k: v for k, v in check.items() if k != "app_slug"}
+        for check in parameters["required_status_checks"]
+    ]
+    assert get_app_ids.await_count == 2
+
+
+async def test_numeric_app_ids_do_not_request_app_slugs():
+    provider = GitHubProvider(None)
+    get_app_ids = AsyncMock(side_effect=AssertionError("unexpected app slug lookup"))
+    provider.rest_api = stub(app=stub(get_app_ids=get_app_ids))
+    data = {"strict": False, "status_checks": ["15368:Pipeline / Status", "98765:check"]}
+    result = await StatusCheckSettings.dict_to_provider_data("test-org", data, provider)
+    assert result["required_status_checks"] == [
+        {"integration_id": 15368, "context": "Pipeline / Status"},
+        {"integration_id": 98765, "context": "check"},
+    ]
+    get_app_ids.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "check,expected",
+    [
+        ({"context": "build"}, "build"),
+        ({"context": "build", "integration_id": None}, "build"),
+        ({"context": "build", "integration_id": -1}, "build"),
+        ({"context": "build", "integration_id": 0}, "build"),
+        ({"context": "build", "integration_id": 15368}, "15368:build"),
+        ({"context": "build", "integration_id": "15368"}, "15368:build"),
+        ({"context": "build", "integration_id": 98765}, "98765:build"),
+        ({"context": "build", "integration_id": 456, "app_slug": "third-party"}, "third-party:build"),
+    ],
+)
+def test_status_check_import_app_identity(check, expected):
+    settings = StatusCheckSettings.from_provider_data("test-org", {"required_status_checks": [check]})
+    assert settings.status_checks == [expected]
+
+
+async def test_status_check_enrichment_preserves_explicit_slug():
+    check = {"context": "build", "integration_id": 456, "app_slug": "explicit-app"}
+    ruleset = {"rules": [{"type": "required_status_checks", "parameters": {"required_status_checks": [check]}}]}
+    await _resolve_ruleset_status_check_apps(ruleset, {"456": "installed-app"}, GitHubProvider(None))
+    assert check["app_slug"] == "explicit-app"
+
+
+async def test_status_check_enrichment_replaces_numeric_slug():
+    check = {"context": "build", "integration_id": 2740, "app_slug": "2740"}
+    ruleset = {"rules": [{"type": "required_status_checks", "parameters": {"required_status_checks": [check]}}]}
+    provider = GitHubProvider(None)
+    get_app_slug = AsyncMock(return_value="renovate")
+    provider.rest_api = stub(app=stub(get_app_slug=get_app_slug))
+    await _resolve_ruleset_status_check_apps(ruleset, {}, provider)
+    get_app_slug.assert_awaited_once_with(2740)
+    assert check["app_slug"] == "renovate"

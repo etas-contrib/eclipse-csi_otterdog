@@ -6,6 +6,7 @@
 #  SPDX-License-Identifier: EPL-2.0
 #  *******************************************************************************
 
+import asyncio
 from datetime import datetime
 from typing import Any
 
@@ -20,6 +21,9 @@ _logger = get_logger(__name__)
 class AppClient(RestClient):
     def __init__(self, rest_api: RestApi):
         super().__init__(rest_api)
+        self._apps: dict[str, dict[str, Any]] = {}
+        self._missing_app_ids: set[str] = set()
+        self._app_lock = asyncio.Lock()
 
     async def get_authenticated_app(self) -> dict[str, Any]:
         _logger.debug("retrieving authenticated app")
@@ -54,11 +58,41 @@ class AppClient(RestClient):
         except GitHubException as ex:
             raise RuntimeError(f"failed creating installation access token:\n{ex}") from ex
 
-    async def get_app_ids(self, app_slug: str) -> tuple[int, str]:
-        _logger.debug("retrieving app node id")
+    async def _get_app(self, identifier: str) -> dict[str, Any] | None:
+        numeric = identifier.isascii() and identifier.isdecimal()
+        if numeric:
+            identifier = str(int(identifier))
+        # GitHub supports the singular endpoint for numeric IDs, although it
+        # is not documented in the public REST reference.
+        path = f"/app/{identifier}" if numeric else f"/apps/{identifier}"
+        # Repository loading is concurrent. Recheck the cache under the lock
+        # so repeated integration IDs do not trigger duplicate requests.
+        async with self._app_lock:
+            if identifier in self._apps:
+                return self._apps[identifier]
+            if numeric and identifier in self._missing_app_ids:
+                return None
+            try:
+                response = await self.requester.request_json("GET", path)
+            except GitHubException as ex:
+                if numeric and ex.status == 404:
+                    self._missing_app_ids.add(identifier)
+                    _logger.warning("cannot resolve GitHub app id '%s', retaining numeric id", identifier)
+                    return None
+                raise RuntimeError(f"failed retrieving app '{identifier}':\n{ex}") from ex
 
-        try:
-            response = await self.requester.request_json("GET", f"/apps/{app_slug}")
-            return response["id"], response["node_id"]
-        except GitHubException as ex:
-            raise RuntimeError(f"failed retrieving app node id:\n{ex}") from ex
+            self._apps[identifier] = response
+            self._apps[str(response["id"])] = response
+            self._apps[response["slug"]] = response
+            self._missing_app_ids.discard(str(response["id"]))
+            return response
+
+    async def get_app_slug(self, app_id: int) -> str | None:
+        response = await self._get_app(str(app_id))
+        return response["slug"] if response is not None else None
+
+    async def get_app_ids(self, app_slug: str) -> tuple[int, str]:
+        response = await self._get_app(app_slug)
+        if response is None:
+            raise RuntimeError(f"failed retrieving app node id for '{app_slug}': app not found")
+        return response["id"], response["node_id"]

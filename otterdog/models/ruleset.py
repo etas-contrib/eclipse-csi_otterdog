@@ -143,12 +143,14 @@ class StatusCheckSettings(EmbeddedModelObject):
         mapping = super().get_mapping_from_provider(org_id, data)
 
         def transform_status_check(status_check):
-            if "app_slug" in status_check:
-                return status_check["app_slug"] + ":" + status_check["context"]
-            elif "integration_id" in status_check:
-                return str(status_check["integration_id"]) + ":" + status_check["context"]
-            else:
-                return status_check["context"]
+            context = status_check["context"]
+            integration_id = status_check.get("integration_id")
+            app_slug = status_check.get("app_slug")
+            if app_slug:
+                return f"{app_slug}:{context}"
+            if integration_id is not None and str(integration_id) not in ("0", "-1"):
+                return f"{integration_id}:{context}"
+            return context
 
         mapping.update(
             {
@@ -174,7 +176,7 @@ class StatusCheckSettings(EmbeddedModelObject):
 
         if status_checks is not None:
 
-            async def get_app_ids(checks) -> dict[str, str]:
+            async def get_app_ids(checks) -> dict[str, int]:
                 app_slugs = set()
 
                 for check in checks:

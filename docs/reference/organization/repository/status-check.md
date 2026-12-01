@@ -12,6 +12,12 @@ status checks that are required to pass before a pull request can be merged into
     [Rulesets](ruleset.md) do not make any distinction between `Any` or `Workflow` as source and thus
     specifying `any:` is not needed for them and will give the same result as omitting it.
 
+For rulesets, Otterdog resolves integration IDs to app slugs using installed apps
+and the GitHub REST API (`GET /app/{app_id}`, an endpoint not currently documented
+in the public REST reference). If an app cannot be found (HTTP 404), rulesets retain
+its numeric integration ID (`<app-id>:<status-name>`), which can be applied without
+a slug lookup. Prefer app slugs in hand-written configuration.
+
 ## Workflows as Required Status Checks
 
 Given the following workflows `ci.yaml` and `job-legal.yaml` in a GitHub repository:

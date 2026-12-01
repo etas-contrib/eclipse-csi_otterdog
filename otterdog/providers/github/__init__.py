@@ -619,8 +619,17 @@ class GitHubProvider:
     async def get_app_node_ids(self, app_names: set[str]) -> dict[str, str]:
         return {app_name: (await self.rest_api.app.get_app_ids(app_name))[1] for app_name in app_names}
 
-    async def get_app_ids(self, app_names: set[str]) -> dict[str, str]:
-        return {app_name: (await self.rest_api.app.get_app_ids(app_name))[0] for app_name in app_names}
+    async def get_app_ids(self, app_names: set[str]) -> dict[str, int]:
+        # Rulesets may contain numeric integration IDs when no slug was available
+        # during import. The /apps/{app_slug} endpoint cannot resolve those IDs.
+        return {
+            app_name: (
+                int(app_name)
+                if app_name.isascii() and app_name.isdecimal()
+                else (await self.rest_api.app.get_app_ids(app_name))[0]
+            )
+            for app_name in app_names
+        }
 
     async def get_ref_for_pull_request(self, org_id: str, repo_name: str, pull_number: str) -> str:
         return await self.rest_api.repo.get_ref_for_pull_request(org_id, repo_name, pull_number)

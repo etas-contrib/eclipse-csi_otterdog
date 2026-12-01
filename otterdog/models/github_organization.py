@@ -12,7 +12,6 @@ import asyncio
 import dataclasses
 import json
 import os
-import re
 from io import StringIO
 from typing import TYPE_CHECKING, Any
 
@@ -746,21 +745,8 @@ class GitHubOrganization:
             if jsonnet_config.default_org_ruleset_config is not None and org.settings.plan == "enterprise":
                 github_rulesets = await provider.get_org_rulesets(github_id)
                 for ruleset in github_rulesets:
-                    r = OrganizationRuleset.from_provider_data(github_id, ruleset)
-
-                    # FIXME: this is a hack to resolve integration_id to an app_slug for OrgRulesets.
-                    #        Unfortunately, the GH Api decides to not include an app_slug for status_checks of
-                    #        OrgRulesets (it is present for RepoRulesets), so we fix that after retrieving
-                    #        the ruleset data. Instead of fixing the dict data, we should pass some additional
-                    #        data to the `from_provider_data` function to make that generic.
-                    if r.required_status_checks is not None:
-                        for i, check in enumerate(r.required_status_checks.status_checks):
-                            if ":" in check:
-                                app, check_name = re.split(":", check, maxsplit=1)
-                                if app in app_installations:
-                                    r.required_status_checks.status_checks[i] = f"{app_installations[app]}:{check_name}"
-
-                    org.add_ruleset(r)
+                    await _resolve_ruleset_status_check_apps(ruleset, app_installations, provider)
+                    org.add_ruleset(OrganizationRuleset.from_provider_data(github_id, ruleset))
             else:
                 _logger.debug("not reading org secrets, no default config available")
 
@@ -792,6 +778,26 @@ class GitHubOrganization:
             task_group.soonify(_load_repos)()
 
         return org
+
+
+async def _resolve_ruleset_status_check_apps(
+    ruleset: dict[str, Any], app_installations: dict[str, str], provider: GitHubProvider
+) -> None:
+    """Resolve integration IDs before converting rulesets to model objects."""
+    for rule in ruleset.get("rules", []):
+        if rule.get("type") == "required_status_checks":
+            for check in rule.get("parameters", {}).get("required_status_checks", []):
+                slug = check.get("app_slug")
+                if slug and not str(slug).isdecimal():
+                    continue
+                integration_id = str(check.get("integration_id") or slug or "0")
+                if not integration_id.isascii() or not integration_id.isdecimal() or int(integration_id) == 0:
+                    continue
+                slug = app_installations.get(integration_id)
+                if not slug or slug.isdecimal():
+                    slug = await provider.rest_api.app.get_app_slug(int(integration_id))
+                if slug:
+                    check["app_slug"] = slug
 
 
 async def _process_single_repo(
@@ -846,13 +852,7 @@ async def _process_single_repo(
                     if actor_id in teams:
                         actor["team_slug"] = teams[actor_id]
 
-            for rule in github_ruleset.get("rules", []):
-                if rule.get("type", None) == "required_status_checks":
-                    required_status_checks = rule.get("parameters", {}).get("required_status_checks", [])
-                    for status_check in required_status_checks:
-                        integration_id = str(status_check.get("integration_id", 0))
-                        if integration_id in app_installations:
-                            status_check["app_slug"] = app_installations[integration_id]
+            await _resolve_ruleset_status_check_apps(github_ruleset, app_installations, gh_client)
 
             repo.add_ruleset(RepositoryRuleset.from_provider_data(github_id, github_ruleset))
     else:
