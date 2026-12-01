@@ -589,6 +589,15 @@ class GitHubOrganization:
             self.repositories, current_organization.repositories, None, context, handler
         )
 
+    async def normalize_ruleset_app_slugs(self, provider: GitHubProvider) -> None:
+        for ruleset in self.rulesets:
+            if is_set_and_present(ruleset.required_status_checks):
+                await ruleset.required_status_checks.normalize_app_slugs(provider)
+        for repo in self.repositories:
+            for ruleset in repo.rulesets:
+                if is_set_and_present(ruleset.required_status_checks):
+                    await ruleset.required_status_checks.normalize_app_slugs(provider)
+
     @classmethod
     def load_from_file(cls, github_id: str, config_file: str) -> GitHubOrganization:
         if not os.path.exists(config_file):
@@ -618,6 +627,7 @@ class GitHubOrganization:
             str(installation["app_id"]): installation["app_slug"]
             for installation in await provider.rest_api.org.get_app_installations(github_id)
         }
+        provider.rest_api.app.remember_app_slugs(app_installations)
 
         @debug_times("settings")
         async def _load_settings() -> OrganizationSettings:
@@ -745,7 +755,6 @@ class GitHubOrganization:
             if jsonnet_config.default_org_ruleset_config is not None and org.settings.plan == "enterprise":
                 github_rulesets = await provider.get_org_rulesets(github_id)
                 for ruleset in github_rulesets:
-                    await _resolve_ruleset_status_check_apps(ruleset, app_installations, provider)
                     org.add_ruleset(OrganizationRuleset.from_provider_data(github_id, ruleset))
             else:
                 _logger.debug("not reading org secrets, no default config available")
@@ -777,27 +786,8 @@ class GitHubOrganization:
             task_group.soonify(_load_rulesets)()
             task_group.soonify(_load_repos)()
 
+        await org.normalize_ruleset_app_slugs(provider)
         return org
-
-
-async def _resolve_ruleset_status_check_apps(
-    ruleset: dict[str, Any], app_installations: dict[str, str], provider: GitHubProvider
-) -> None:
-    """Resolve integration IDs before converting rulesets to model objects."""
-    for rule in ruleset.get("rules", []):
-        if rule.get("type") == "required_status_checks":
-            for check in rule.get("parameters", {}).get("required_status_checks", []):
-                slug = check.get("app_slug")
-                if slug and not str(slug).isdecimal():
-                    continue
-                integration_id = str(check.get("integration_id") or slug or "0")
-                if not integration_id.isascii() or not integration_id.isdecimal() or int(integration_id) == 0:
-                    continue
-                slug = app_installations.get(integration_id)
-                if not slug or slug.isdecimal():
-                    slug = await provider.rest_api.app.get_app_slug(int(integration_id))
-                if slug:
-                    check["app_slug"] = slug
 
 
 async def _process_single_repo(
@@ -851,8 +841,6 @@ async def _process_single_repo(
                     actor_id = str(actor.get("actor_id", 0))
                     if actor_id in teams:
                         actor["team_slug"] = teams[actor_id]
-
-            await _resolve_ruleset_status_check_apps(github_ruleset, app_installations, gh_client)
 
             repo.add_ruleset(RepositoryRuleset.from_provider_data(github_id, github_ruleset))
     else:

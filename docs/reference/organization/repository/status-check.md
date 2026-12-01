@@ -12,11 +12,12 @@ status checks that are required to pass before a pull request can be merged into
     [Rulesets](ruleset.md) do not make any distinction between `Any` or `Workflow` as source and thus
     specifying `any:` is not needed for them and will give the same result as omitting it.
 
-For rulesets, Otterdog resolves integration IDs to app slugs using installed apps
-and the GitHub REST API (`GET /app/{app_id}`, an endpoint not currently documented
-in the public REST reference). If an app cannot be found (HTTP 404), rulesets retain
-its numeric integration ID (`<app-id>:<status-name>`), which can be applied without
-a slug lookup. Prefer app slugs in hand-written configuration.
+For rulesets, a numeric app ID (`<app-id>:<status-name>`) is also supported.
+It has the same app binding as the corresponding slug. On fetch/import and live
+plan/apply, numeric IDs are normalized to slugs when possible, using installed
+apps or the GitHub REST API (`GET /app/{app_id}`, an undocumented endpoint).
+An HTTP 404 leaves the numeric ID intact. Checks without an app prefix are
+not bound to a specific GitHub App.
 
 ## Workflows as Required Status Checks
 

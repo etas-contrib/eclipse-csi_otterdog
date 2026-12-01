@@ -7,17 +7,15 @@
 #  *******************************************************************************
 
 import logging
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import pytest
 from jsonbender import bend
 from pretend import stub
 
-from otterdog.models.github_organization import _resolve_ruleset_status_check_apps
 from otterdog.models.organization_ruleset import OrganizationRuleset
 from otterdog.models.repo_ruleset import RepositoryRuleset
 from otterdog.models.ruleset import Ruleset, StatusCheckSettings
-from otterdog.providers.github import GitHubProvider
 from otterdog.utils import Change
 
 
@@ -501,109 +499,104 @@ class TestRuleset:
         assert result["required_copilot_review"] is not None
 
 
-@pytest.mark.parametrize("ruleset_type", [RepositoryRuleset, OrganizationRuleset])
-async def test_ruleset_status_check_app_roundtrip(ruleset_type):
-    provider = GitHubProvider(None)
-    apps = {"github-actions": (15368, "actions-node"), "third-party": (456, "third-party-node")}
-    get_app_ids = AsyncMock(side_effect=apps.__getitem__)
-    get_app_slug = AsyncMock(side_effect={15368: "github-actions", 98765: None}.__getitem__)
-    provider.rest_api = stub(app=stub(get_app_ids=get_app_ids, get_app_slug=get_app_slug))
-    configured = {
+class TestStatusCheckSettings:
+    def make_provider(self, app_ids: dict[str, int] | None = None):
+        async def get_app_ids(app_slugs):
+            return {slug: app_ids[slug] for slug in app_slugs}
+
+        return stub(get_app_ids=get_app_ids)
+
+    async def test_get_mapping_to_provider_numeric_integration_id(self):
+        # a status check reported only by integration_id (no app_slug) is imported
+        # as a bare numeric token, e.g. "15368:Test Summary"; apply must use it
+        # directly instead of resolving it as an app slug via GET /apps/{id}.
+        data = {"status_checks": ["15368:Test Summary"], "strict": True}
+        provider = self.make_provider()
+
+        mapping = await StatusCheckSettings.get_mapping_to_provider("test-org", data, provider)
+        result = bend(mapping, data)
+
+        assert result["required_status_checks"] == [{"integration_id": 15368, "context": "Test Summary"}]
+
+    async def test_get_mapping_to_provider_app_slug(self):
+        data = {"status_checks": ["github-actions:build"], "strict": True}
+        provider = self.make_provider(app_ids={"github-actions": 123})
+
+        mapping = await StatusCheckSettings.get_mapping_to_provider("test-org", data, provider)
+        result = bend(mapping, data)
+
+        assert result["required_status_checks"] == [{"integration_id": 123, "context": "build"}]
+
+    async def test_get_mapping_to_provider_any(self):
+        data = {"status_checks": ["any:build"], "strict": True}
+        provider = self.make_provider()
+
+        mapping = await StatusCheckSettings.get_mapping_to_provider("test-org", data, provider)
+        result = bend(mapping, data)
+
+        assert result["required_status_checks"] == [{"context": "build"}]
+
+
+@pytest.mark.parametrize("integration_id", [None, 0, -1, "-1"])
+def test_unbound_provider_status_check(integration_id):
+    status = StatusCheckSettings.from_provider_data(
+        "test-org",
+        {
+            "required_status_checks": [{"context": "build", "integration_id": integration_id}],
+            "strict_required_status_checks_policy": True,
+        },
+    )
+    assert status.status_checks == ["build"]
+
+
+@pytest.mark.parametrize("prefix", ["github-actions", "15368"])
+async def test_normalize_ruleset_status_checks_roundtrip(prefix):
+    from unittest.mock import AsyncMock
+
+    from otterdog.models.github_organization import GitHubOrganization
+    from otterdog.providers.github.rest.app_client import AppClient
+
+    request = AsyncMock(return_value={"id": 15368, "slug": "github-actions", "node_id": "opaque"})
+    client = AppClient(stub(requester=stub(request_json=request)))
+
+    async def get_app_ids(slugs):
+        return {slug: (await client.get_app_ids(slug))[0] for slug in slugs}
+
+    provider = stub(rest_api=stub(app=client), get_app_ids=get_app_ids)
+
+    # The same traversal is used for both live and desired organizations,
+    # including newly added rulesets that have no matching current object.
+    def make_org(settings):
+        org = GitHubOrganization("test", "test-org", None)
+        org.rulesets = [stub(required_status_checks=settings[0])]
+        org.repositories = [stub(rulesets=[stub(required_status_checks=settings[1])])]
+        return org
+
+    desired = [StatusCheckSettings(False, True, [f"{prefix}:image-scan", "any:build"]) for _ in range(2)]
+    data = {
+        "required_status_checks": [{"context": "image-scan", "integration_id": 15368}, {"context": "build"}],
+        "strict_required_status_checks_policy": True,
         "do_not_enforce_on_create": False,
-        "strict": False,
-        "status_checks": [
-            "github-actions:Check Known Good Matches with Bazel",
-            "github-actions:Pipeline / Status",
-            "github-actions:copyright-check",
-            "third-party:check:with:colons",
-            "98765:unknown-app-check",
-            "unbound-check",
-        ],
     }
-    expected = StatusCheckSettings.from_model_data(configured)
-    parameters = await StatusCheckSettings.dict_to_provider_data("test-org", configured, provider)
-    assert parameters["required_status_checks"] == [
-        {"integration_id": 15368, "context": "Check Known Good Matches with Bazel"},
-        {"integration_id": 15368, "context": "Pipeline / Status"},
-        {"integration_id": 15368, "context": "copyright-check"},
-        {"integration_id": 456, "context": "check:with:colons"},
-        {"integration_id": 98765, "context": "unknown-app-check"},
-        {"context": "unbound-check"},
-    ]
-    assert get_app_ids.await_count == 2
-    get_app_ids.assert_any_await("github-actions")
-    get_app_ids.assert_any_await("third-party")
+    current = [StatusCheckSettings.from_provider_data("test-org", data) for _ in range(2)]
+    await make_org(current).normalize_ruleset_app_slugs(provider)
+    await make_org(desired).normalize_ruleset_app_slugs(provider)
 
-    raw_ruleset = {
-        "id": 123,
-        "name": "Default branch review",
-        "enforcement": "active",
-        "target": "branch",
-        "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
-        "bypass_actors": [],
-        "rules": [{"type": "required_status_checks", "parameters": parameters}],
-    }
-    # The installations endpoint does not list the built-in Actions app.
-    await _resolve_ruleset_status_check_apps(raw_ruleset, {"456": "third-party"}, provider)
-    live = ruleset_type.from_provider_data("test-org", raw_ruleset)
-    assert live.required_status_checks.status_checks == configured["status_checks"]
-    assert expected.get_difference_from(live.required_status_checks) is None
-
-    # A subsequent write of the imported model must preserve app bindings.
-    get_app_ids.reset_mock()
-    imported = {**configured, "status_checks": live.required_status_checks.status_checks}
-    result = await StatusCheckSettings.dict_to_provider_data("test-org", imported, provider)
-    assert result["required_status_checks"] == [
-        {k: v for k, v in check.items() if k != "app_slug"}
-        for check in parameters["required_status_checks"]
-    ]
-    assert get_app_ids.await_count == 2
+    for expected, actual in zip(desired, current, strict=True):
+        assert expected.status_checks == actual.status_checks == ["github-actions:image-scan", "build"]
+        assert expected.get_difference_from(actual) is None
+        config = {"status_checks": expected.status_checks, "strict": True}
+        mapping = await StatusCheckSettings.get_mapping_to_provider("test-org", config, provider)
+        assert bend(mapping, config)["required_status_checks"] == data["required_status_checks"]
+    request.assert_awaited_once_with("GET", "/app/15368")
 
 
-async def test_numeric_app_ids_do_not_request_app_slugs():
-    provider = GitHubProvider(None)
-    get_app_ids = AsyncMock(side_effect=AssertionError("unexpected app slug lookup"))
-    provider.rest_api = stub(app=stub(get_app_ids=get_app_ids))
-    data = {"strict": False, "status_checks": ["15368:Pipeline / Status", "98765:check"]}
-    result = await StatusCheckSettings.dict_to_provider_data("test-org", data, provider)
-    assert result["required_status_checks"] == [
-        {"integration_id": 15368, "context": "Pipeline / Status"},
-        {"integration_id": 98765, "context": "check"},
-    ]
-    get_app_ids.assert_not_awaited()
+async def test_normalize_preserves_unresolved_numeric_checks_and_colons():
+    from unittest.mock import AsyncMock
 
-
-@pytest.mark.parametrize(
-    "check,expected",
-    [
-        ({"context": "build"}, "build"),
-        ({"context": "build", "integration_id": None}, "build"),
-        ({"context": "build", "integration_id": -1}, "build"),
-        ({"context": "build", "integration_id": 0}, "build"),
-        ({"context": "build", "integration_id": 15368}, "15368:build"),
-        ({"context": "build", "integration_id": "15368"}, "15368:build"),
-        ({"context": "build", "integration_id": 98765}, "98765:build"),
-        ({"context": "build", "integration_id": 456, "app_slug": "third-party"}, "third-party:build"),
-    ],
-)
-def test_status_check_import_app_identity(check, expected):
-    settings = StatusCheckSettings.from_provider_data("test-org", {"required_status_checks": [check]})
-    assert settings.status_checks == [expected]
-
-
-async def test_status_check_enrichment_preserves_explicit_slug():
-    check = {"context": "build", "integration_id": 456, "app_slug": "explicit-app"}
-    ruleset = {"rules": [{"type": "required_status_checks", "parameters": {"required_status_checks": [check]}}]}
-    await _resolve_ruleset_status_check_apps(ruleset, {"456": "installed-app"}, GitHubProvider(None))
-    assert check["app_slug"] == "explicit-app"
-
-
-async def test_status_check_enrichment_replaces_numeric_slug():
-    check = {"context": "build", "integration_id": 2740, "app_slug": "2740"}
-    ruleset = {"rules": [{"type": "required_status_checks", "parameters": {"required_status_checks": [check]}}]}
-    provider = GitHubProvider(None)
-    get_app_slug = AsyncMock(return_value="renovate")
-    provider.rest_api = stub(app=stub(get_app_slug=get_app_slug))
-    await _resolve_ruleset_status_check_apps(ruleset, {}, provider)
-    get_app_slug.assert_awaited_once_with(2740)
-    assert check["app_slug"] == "renovate"
+    lookup = AsyncMock(return_value=None)
+    provider = stub(rest_api=stub(app=stub(get_app_slug=lookup)))
+    settings = StatusCheckSettings(False, True, ["999999999:build:linux", "build", "vendor:scan:linux"])
+    await settings.normalize_app_slugs(provider)
+    assert settings.status_checks == ["999999999:build:linux", "build", "vendor:scan:linux"]
+    lookup.assert_awaited_once_with(999999999)

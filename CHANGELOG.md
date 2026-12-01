@@ -2,6 +2,10 @@
 
 ## [1.3.4] - Unreleased
 
+### Fixed
+
+ - Fix provider transformation for ruleset status checks ([#695](https://github.com/eclipse-csi/otterdog/issues/695))
+
 ## [1.3.3] - 08/05/2026
 
 ### Fixed

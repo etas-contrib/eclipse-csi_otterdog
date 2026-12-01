@@ -125,6 +125,24 @@ class StatusCheckSettings(EmbeddedModelObject):
     strict: bool
     status_checks: list[str]
 
+    async def normalize_app_slugs(self, provider: GitHubProvider) -> None:
+        """Use canonical app slugs for both configured and imported rulesets."""
+        if not is_set_and_present(self.status_checks):
+            return
+
+        for index, check in enumerate(self.status_checks):
+            app, separator, context = check.partition(":")
+            if not separator:
+                continue
+            if app == "any":
+                self.status_checks[index] = context
+            elif app.isascii() and app.isdecimal():
+                slug = await provider.rest_api.app.get_app_slug(int(app))
+                if slug is not None:
+                    self.status_checks[index] = f"{slug}:{context}"
+                else:
+                    self.status_checks[index] = f"{int(app)}:{context}"
+
     def validate(self, context: ValidationContext, parent_object: Any) -> None:
         for key in ["strict", "status_checks"]:
             value = self.__getattribute__(key)
@@ -143,9 +161,9 @@ class StatusCheckSettings(EmbeddedModelObject):
         mapping = super().get_mapping_from_provider(org_id, data)
 
         def transform_status_check(status_check):
-            context = status_check["context"]
-            integration_id = status_check.get("integration_id")
             app_slug = status_check.get("app_slug")
+            integration_id = status_check.get("integration_id")
+            context = status_check["context"]
             if app_slug:
                 return f"{app_slug}:{context}"
             if integration_id is not None and str(integration_id) not in ("0", "-1"):
@@ -176,14 +194,14 @@ class StatusCheckSettings(EmbeddedModelObject):
 
         if status_checks is not None:
 
-            async def get_app_ids(checks) -> dict[str, int]:
+            async def get_app_ids(checks) -> dict[str, str]:
                 app_slugs = set()
 
                 for check in checks:
                     if ":" in check:
                         app_slug, _context = re.split(":", check, maxsplit=1)
 
-                        if app_slug != "any" and " " not in app_slug:
+                        if app_slug != "any" and " " not in app_slug and not app_slug.isdigit():
                             app_slugs.add(app_slug)
 
                 return await provider.get_app_ids(app_slugs)
@@ -207,6 +225,8 @@ class StatusCheckSettings(EmbeddedModelObject):
 
             if app_slug is None:
                 return {"context": context}
+            elif app_slug.isdigit():
+                return {"integration_id": int(app_slug), "context": context}
             else:
                 return {"integration_id": app_ids[app_slug], "context": context}
 

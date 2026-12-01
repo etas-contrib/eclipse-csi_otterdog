@@ -175,6 +175,11 @@ class DiffOperation(Operation):
                 self.printer.print_error(f"failed to load current configuration\n{e!s}")
                 return 1
 
+            if not self.coerce_current_org():
+                # Live plans must compare the same representation as fetch/import.
+                # This also normalizes the ADD path, which has no current ruleset.
+                await expected_org.normalize_ruleset_app_slugs(self.gh_client)
+
             expected_org, current_org = self.preprocess_orgs(expected_org, current_org)
 
             def handle(patch: LivePatch) -> None:

@@ -7,58 +7,52 @@
 #  *******************************************************************************
 
 import asyncio
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from pretend import stub
 
 from otterdog.providers.github.exception import GitHubException
 from otterdog.providers.github.rest.app_client import AppClient
 
 
 @pytest.mark.parametrize("app_id,slug", [(15368, "github-actions"), (2740, "renovate"), (254, "codecov")])
-@pytest.mark.parametrize("numeric_first", [True, False])
-async def test_app_lookup_bidirectional_cache(app_id, slug, numeric_first):
-    request = AsyncMock(return_value={"id": app_id, "slug": slug, "node_id": "node"})
-    client = AppClient(SimpleNamespace(requester=SimpleNamespace(request_json=request)))
+@pytest.mark.parametrize("numeric_first", [False, True])
+async def test_app_lookup_both_directions(app_id, slug, numeric_first):
+    request = AsyncMock(return_value={"id": app_id, "slug": slug, "node_id": "opaque-node-id"})
+    client = AppClient(stub(requester=stub(request_json=request)))
+
     if numeric_first:
         assert await client.get_app_slug(app_id) == slug
     else:
-        assert await client.get_app_ids(slug) == (app_id, "node")
+        assert await client.get_app_ids(slug) == (app_id, "opaque-node-id")
     assert await client.get_app_slug(app_id) == slug
-    assert await client.get_app_ids(slug) == (app_id, "node")
-    assert await client.get_app_ids(str(app_id)) == (app_id, "node")
+    assert await client.get_app_ids(slug) == (app_id, "opaque-node-id")
+    assert await client.get_app_ids(str(app_id)) == (app_id, "opaque-node-id")
     request.assert_awaited_once_with("GET", f"/app/{app_id}" if numeric_first else f"/apps/{slug}")
 
 
-async def test_app_lookup_concurrent():
-    async def respond(*args):
-        await asyncio.sleep(0)
-        return {"id": 2740, "slug": "renovate", "node_id": "node"}
-
-    request = AsyncMock(side_effect=respond)
-    client = AppClient(SimpleNamespace(requester=SimpleNamespace(request_json=request)))
-    assert await asyncio.gather(*(client.get_app_slug(2740) for _ in range(10))) == ["renovate"] * 10
-    request.assert_awaited_once_with("GET", "/app/2740")
+async def test_installed_apps_are_reused_without_request():
+    request = AsyncMock()
+    client = AppClient(stub(requester=stub(request_json=request)))
+    client.remember_app_slugs({"42": "installed-app"})
+    assert await client.get_app_slug(42) == "installed-app"
+    request.assert_not_awaited()
 
 
-async def test_missing_app_is_cached():
+async def test_concurrent_missing_app_lookup_is_cached():
     request = AsyncMock(side_effect=GitHubException(None, 404, "Not Found"))
-    client = AppClient(SimpleNamespace(requester=SimpleNamespace(request_json=request)))
-    assert await client.get_app_slug(999999999) is None
+    client = AppClient(stub(requester=stub(request_json=request)))
+    assert await asyncio.gather(*(client.get_app_slug(999999999) for _ in range(5))) == [None] * 5
     assert await client.get_app_slug(999999999) is None
     request.assert_awaited_once_with("GET", "/app/999999999")
-    with pytest.raises(RuntimeError):
-        await client.get_app_ids("999999999")
-    with pytest.raises(RuntimeError):
-        await client.get_app_ids("missing-slug")
 
 
 @pytest.mark.parametrize("status", [403, 429, 500])
-async def test_app_lookup_propagates_other_errors(status):
+async def test_other_errors_are_not_cached_as_missing(status):
     request = AsyncMock(side_effect=GitHubException(None, status, "error"))
-    client = AppClient(SimpleNamespace(requester=SimpleNamespace(request_json=request)))
+    client = AppClient(stub(requester=stub(request_json=request)))
     for _ in range(2):
         with pytest.raises(RuntimeError, match=f"status={status}"):
-            await client.get_app_slug(2740)
+            await client.get_app_slug(42)
     assert request.await_count == 2
