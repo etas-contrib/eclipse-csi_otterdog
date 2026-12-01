@@ -143,6 +143,37 @@ class StatusCheckSettings(EmbeddedModelObject):
                 else:
                     self.status_checks[index] = f"{int(app)}:{context}"
 
+    async def normalize_app_ids_for_comparison(self, provider: GitHubProvider) -> None:
+        """Compare checks by GitHub integration ID, independent of app spelling.
+
+        This is applied only to in-memory models used for plan/local-plan.
+        Export/import still uses the human-readable app slug where available.
+        """
+        if not is_set_and_present(self.status_checks):
+            return
+
+        slugs: set[str] = set()
+        for check in self.status_checks:
+            app, separator, _context = check.partition(":")
+            if separator and app != "any" and not (app.isascii() and app.isdecimal()) and " " not in app:
+                slugs.add(app)
+
+        app_ids = await provider.get_app_ids(slugs) if slugs else {}
+        normalized = []
+        for check in self.status_checks:
+            app, separator, context = check.partition(":")
+            if not separator:
+                normalized.append(check)
+            elif app == "any":
+                normalized.append(context)
+            elif app.isascii() and app.isdecimal():
+                normalized.append(f"{int(app)}:{context}")
+            elif app in app_ids:
+                normalized.append(f"{int(app_ids[app])}:{context}")
+            else:
+                normalized.append(check)
+        self.status_checks = normalized
+
     def validate(self, context: ValidationContext, parent_object: Any) -> None:
         for key in ["strict", "status_checks"]:
             value = self.__getattribute__(key)

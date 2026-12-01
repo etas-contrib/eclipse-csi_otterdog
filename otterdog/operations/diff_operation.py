@@ -175,10 +175,11 @@ class DiffOperation(Operation):
                 self.printer.print_error(f"failed to load current configuration\n{e!s}")
                 return 1
 
-            if not self.coerce_current_org():
-                # Live plans must compare the same representation as fetch/import.
-                # This also normalizes the ADD path, which has no current ruleset.
-                await expected_org.normalize_ruleset_app_slugs(self.gh_client)
+            # Compare the GitHub integration identity, not the presentation of
+            # an app as a numeric ID or a slug. Apply to both live and local
+            # plans; neither modifies the Jsonnet source or the import format.
+            await expected_org.normalize_ruleset_app_ids_for_comparison(self.gh_client)
+            await current_org.normalize_ruleset_app_ids_for_comparison(self.gh_client)
 
             expected_org, current_org = self.preprocess_orgs(expected_org, current_org)
 

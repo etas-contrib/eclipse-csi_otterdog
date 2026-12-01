@@ -598,6 +598,16 @@ class GitHubOrganization:
                 if is_set_and_present(ruleset.required_status_checks):
                     await ruleset.required_status_checks.normalize_app_slugs(provider)
 
+    async def normalize_ruleset_app_ids_for_comparison(self, provider: GitHubProvider) -> None:
+        """Use canonical integration IDs only for plan/local-plan comparison."""
+        for ruleset in self.rulesets:
+            if is_set_and_present(ruleset.required_status_checks):
+                await ruleset.required_status_checks.normalize_app_ids_for_comparison(provider)
+        for repo in self.repositories:
+            for ruleset in repo.rulesets:
+                if is_set_and_present(ruleset.required_status_checks):
+                    await ruleset.required_status_checks.normalize_app_ids_for_comparison(provider)
+
     @classmethod
     def load_from_file(cls, github_id: str, config_file: str) -> GitHubOrganization:
         if not os.path.exists(config_file):
