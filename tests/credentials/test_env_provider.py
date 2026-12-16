@@ -156,18 +156,32 @@ class TestErrorHandling:
 
         assert str(err.value) == "environment variable 'OTTER_API_TOKEN' for key 'api_token' not found"
 
-    def test_get_secret_raises(self):
-        """Raises RuntimeError when secret retrieval is attempted (unsupported operation)."""
+    def test_get_secret_preserves_value(self, monkeypatch):
+        monkeypatch.setenv("OTTER_TEST_SECRET", "  first line\nsecond line\n")
+        assert EnvVault().get_secret("OTTER_TEST_SECRET") == "  first line\nsecond line\n"
+
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_get_secret_raises_when_unset_or_empty(self, monkeypatch, value):
         vault = EnvVault()
+        if value is None:
+            monkeypatch.delenv("OTTER_TEST_SECRET", raising=False)
+        else:
+            monkeypatch.setenv("OTTER_TEST_SECRET", value)
 
-        with pytest.raises(RuntimeError) as err:
-            vault.get_secret("dummy")
-
-        assert str(err.value) == "env vault does not support secrets"
+        with pytest.raises(RuntimeError, match="environment variable 'OTTER_TEST_SECRET' for secret is unset or empty"):
+            vault.get_secret("OTTER_TEST_SECRET")
 
 
 class TestConfigIntegration:
     """Tests for EnvVault integration with OtterdogConfig and default handling."""
+
+    def test_resolves_env_secret_independently_of_login_provider(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("OTTER_TEST_SECRET", "secret-from-env")
+        config = OtterdogConfig({"defaults": {"credentials": {"provider": "plain"}}}, True, str(tmp_path))
+        resolver = CredentialResolver(config)
+
+        assert resolver.is_supported_secret_provider("env")
+        assert resolver.get_secret("env:OTTER_TEST_SECRET") == "secret-from-env"
 
     def test_get_credentials_resolves_env_provider_via_config(self, monkeypatch, tmp_path):
         """Resolves EnvVault credentials through OtterdogConfig when provider='env'."""

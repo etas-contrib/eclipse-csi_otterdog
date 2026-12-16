@@ -118,7 +118,10 @@ class EnvVault(CredentialProvider):
         return Credentials(username, password, totp_secret, github_token)
 
     def get_secret(self, data: str) -> str:
-        raise RuntimeError("env vault does not support secrets")
+        value = os.getenv(data)
+        if not value:
+            raise RuntimeError(f"environment variable '{data}' for secret is unset or empty")
+        return value
 
     def __repr__(self) -> str:
         return "EnvVault()"

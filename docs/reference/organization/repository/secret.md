@@ -19,6 +19,16 @@ The secret value can be resolved via a credential provider. The supported format
     "secret": "pass:path/to/repo/secret"
     ```
 
+- Environment: `env:<variable_name>`
+
+  ``` jsonnet
+  value: "env:TEST_SECRET"
+  ```
+
+  Set `TEST_SECRET` in the environment of the Otterdog process. An unset or empty variable is an error.
+  This reference is independent of the provider configured for GitHub login. Only use it with trusted
+  Otterdog configurations, and limit which secrets are available in the process environment.
+
 !!! note
 
     After executing an `import` operation, the secret will be set to `********` as GitHub will not disclose the
