@@ -377,6 +377,13 @@ class Operation(ABC):
         if expected_value is None:
             expected_value = []
 
+        if any(isinstance(x, dict | list) for x in [*current_value, *expected_value]):
+            # objects can neither be ordered nor compared by the matcher, show them in a canonical form
+            import json
+
+            current_value = [json.dumps(x, sort_keys=True) for x in current_value]
+            expected_value = [json.dumps(x, sort_keys=True) for x in expected_value]
+
         a = sorted(current_value)
         b = sorted(expected_value)
 

@@ -20,6 +20,7 @@ _logger = get_logger(__name__)
 class OrgClient(RestClient):
     def __init__(self, rest_api: RestApi):
         super().__init__(rest_api)
+        self._custom_repository_roles: dict[str, list[dict[str, Any]]] = {}
 
     async def get_id(self, org_id: str) -> int:
         _logger.debug("retrieving id for org '%s'", org_id)
@@ -191,6 +192,35 @@ class OrgClient(RestClient):
             return None
         except GitHubException as ex:
             raise RuntimeError(f"failed retrieving custom roles for org '{org_id}':\n{ex}") from ex
+
+    async def get_custom_repository_roles(self, org_id: str) -> list[dict[str, Any]]:
+        """Returns the custom repository roles of an organization, an empty list if it can not have any."""
+        if org_id in self._custom_repository_roles:
+            return self._custom_repository_roles[org_id]
+
+        _logger.debug("retrieving custom repository roles for org '%s'", org_id)
+
+        try:
+            result = await self.requester.request_json("GET", f"/orgs/{org_id}/custom-repository-roles")
+            roles = result.get("custom_roles", [])
+        except (GitHubException, InsufficientPermissionsException) as ex:
+            if ex.status == 404:
+                # custom repository roles are only available for organizations with an enterprise plan
+                _logger.debug("custom repository roles are not available for org '%s'", org_id)
+            elif ex.status == 403:
+                # rulesets referring to a custom repository role can not be mapped, but everything else still can
+                _logger.warning(
+                    "not permitted to read the custom repository roles of org '%s', "
+                    "rulesets using one as bypass actor can not be processed",
+                    org_id,
+                )
+            else:
+                raise RuntimeError(f"failed retrieving custom repository roles for org '{org_id}':\n{ex}") from ex
+
+            roles = []
+
+        self._custom_repository_roles[org_id] = roles
+        return roles
 
     async def get_custom_roles(self, org_id: str) -> list[dict[str, Any]]:
         _logger.debug("retrieving custom roles for org '%s'", org_id)

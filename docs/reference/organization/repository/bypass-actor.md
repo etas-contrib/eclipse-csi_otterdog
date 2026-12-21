@@ -14,6 +14,8 @@ The following roles are currently supported:
 - RepositoryAdmin
 - OrganizationAdmin
 
+Any other role name refers to a custom repository role of the organization, e.g. `#Release Manager`.
+
 !!! note
 
     Currently, GitHub does not support to specify individual users as a bypass actor for a ruleset.
