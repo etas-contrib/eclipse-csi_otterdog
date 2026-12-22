@@ -81,6 +81,7 @@ orgs.newStatusChecks() {
 | _requires_code_owner_review_        | boolean  | If enabled, require an approved review in pull requests including files with a designated code owner              |                                     |
 | _requires_last_push_approval_       | boolean  | Whether the most recent push must be approved by someone other than the person who pushed it                      |                                     |
 | _requires_review_thread_resolution_ | boolean  | If enabled, all conversations on code must be resolved before a pull request can be merged into a matching branch |                                     |
+| _required_reviewers_                | list\[[RequiredReviewer](#required-reviewers)\] | Teams that must approve pull requests changing matching files                                                     | At most 15 entries                  |
 
 #### Jsonnet Function
 
@@ -88,6 +89,25 @@ orgs.newStatusChecks() {
 orgs.newPullRequest() {
   <key>: <value>
 }
+```
+
+#### Required Reviewers
+
+Requires an approval from members of specific teams, similar to a `CODEOWNERS` file but without the need
+to maintain one in the repository. GitHub adds the team as reviewer to matching pull requests.
+
+| Key                 | Value          | Description                                                                 | Notes                                                                    |
+|---------------------|----------------|-----------------------------------------------------------------------------|--------------------------------------------------------------------------|
+| _reviewer_          | string         | The team that must approve, in the format `@<organization>/<team-slug>`     | The team needs write access to the repository for its approvals to count |
+| _file_patterns_     | list\[string\] | Patterns of the changed files for which the approval is required            | Same format as a `.gitignore` file; a leading `!` negates a pattern      |
+| _minimum_approvals_ | integer        | The number of approvals required from the team                              | With `0` the team is added as reviewer, but its approval is optional     |
+
+``` jsonnet
+required_pull_request+: {
+  required_reviewers: [
+    { reviewer: "@OtterdogTest/committers", file_patterns: ["*"], minimum_approvals: 1 },
+  ],
+},
 ```
 
 ### Merge Queue Settings

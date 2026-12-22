@@ -53,9 +53,18 @@ class PullRequestSettings(EmbeddedModelObject):
     requires_code_owner_review: bool
     requires_last_push_approval: bool
     requires_review_thread_resolution: bool
+    # Teams whose approval is required, each entry having the form
+    # {"reviewer": "@<organization>/<team-slug>", "file_patterns": [...], "minimum_approvals": <int>}.
+    # Optional so that default configurations predating this setting remain valid.
+    required_reviewers: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+
+    MAX_REQUIRED_REVIEWERS: ClassVar[int] = 15
 
     def validate(self, context: ValidationContext, parent_object: Any) -> None:
         for key in self.keys(False):
+            if key == "required_reviewers":
+                continue
+
             value = self.__getattribute__(key)
             if is_unset(value):
                 context.add_failure(
@@ -73,6 +82,102 @@ class PullRequestSettings(EmbeddedModelObject):
                     f"'{self.required_approving_review_count}' while only integers in the range [0, 10] are allowed.",
                 )
 
+    @classmethod
+    def get_mapping_from_model(cls) -> dict[str, Any]:
+        mapping = super().get_mapping_from_model()
+        # Default configurations predating this setting do not define it: nothing is required then,
+        # which also makes removing the setting from a configuration a detectable change.
+        mapping["required_reviewers"] = OptionalS("required_reviewers", default=[])
+        return mapping
+
+    def validate_required_reviewers(self, context: ValidationContext, header: str, org_id: str | None = None) -> None:
+        """
+        Validates the teams required as reviewers.
+
+        :param header: the header of the ruleset these settings belong to, used in failure messages
+        :param org_id: the organization the teams have to belong to, not checked if omitted
+        """
+        if not is_set_and_present(self.required_reviewers):
+            return
+
+        if len(self.required_reviewers) > self.MAX_REQUIRED_REVIEWERS:
+            context.add_failure(
+                FailureType.ERROR,
+                f"{header} has {len(self.required_reviewers)} entries in 'required_pull_request.required_reviewers' "
+                f"while at most {self.MAX_REQUIRED_REVIEWERS} are allowed.",
+            )
+
+        for index, entry in enumerate(self.required_reviewers):
+            prefix = f"{header} has an invalid entry 'required_pull_request.required_reviewers[{index}]': "
+
+            if not isinstance(entry, dict):
+                context.add_failure(FailureType.ERROR, f"{prefix}expected an object but got '{entry}'.")
+                continue
+
+            unknown_keys = set(entry.keys()) - {"reviewer", "file_patterns", "minimum_approvals"}
+            if len(unknown_keys) > 0:
+                context.add_failure(FailureType.ERROR, f"{prefix}unknown keys {sorted(unknown_keys)}.")
+
+            reviewer = entry.get("reviewer")
+            if not isinstance(reviewer, str) or re.fullmatch(r"@[^/@\s]+/[^/@\s]+", reviewer) is None:
+                context.add_failure(
+                    FailureType.ERROR,
+                    f"{prefix}'reviewer' must be a team of the form '@<organization>/<team-slug>' but is '{reviewer}'.",
+                )
+            else:
+                # the live state names a team as '@<organization>/<team-slug>' with a lowercase slug,
+                # any other spelling would be reported as a change by every plan.
+                organization, team_slug = reviewer[1:].split("/")
+                if org_id is not None and organization != org_id:
+                    context.add_failure(
+                        FailureType.ERROR,
+                        f"{prefix}'reviewer' must be a team of organization '{org_id}' but is '{reviewer}'.",
+                    )
+                if team_slug != team_slug.lower():
+                    context.add_failure(
+                        FailureType.ERROR,
+                        f"{prefix}'reviewer' must use the lowercase slug of the team but is '{reviewer}'.",
+                    )
+
+            file_patterns = entry.get("file_patterns")
+            if (
+                not isinstance(file_patterns, list)
+                or len(file_patterns) == 0
+                or not all(isinstance(x, str) and len(x) > 0 for x in file_patterns)
+            ):
+                context.add_failure(
+                    FailureType.ERROR,
+                    f"{prefix}'file_patterns' must be a non-empty list of patterns but is '{file_patterns}'.",
+                )
+
+            minimum_approvals = entry.get("minimum_approvals")
+            if not isinstance(minimum_approvals, int) or isinstance(minimum_approvals, bool) or minimum_approvals < 0:
+                context.add_failure(
+                    FailureType.ERROR,
+                    f"{prefix}'minimum_approvals' must be a non-negative integer but is '{minimum_approvals}'.",
+                )
+
+    @staticmethod
+    def _required_reviewers_from_provider(reviewers: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+        result = []
+        for entry in reviewers or []:
+            reviewer = entry.get("reviewer", {})
+            # GitHub only reports the id of the team, the slug is associated to it while loading the rulesets.
+            team_slug = reviewer.get("team_slug")
+            if team_slug is None:
+                _logger.warning("fail to map required reviewer '%s', skipping", reviewer.get("id", "unknown"))
+                continue
+
+            result.append(
+                {
+                    "reviewer": f"@{team_slug}",
+                    "file_patterns": entry.get("file_patterns", []),
+                    "minimum_approvals": entry.get("minimum_approvals", 0),
+                }
+            )
+
+        return result
+
     def get_jsonnet_template_function(self, jsonnet_config: JsonnetConfig, extend: bool) -> str | None:
         return f"orgs.{jsonnet_config.create_pull_request}"
 
@@ -87,6 +192,9 @@ class PullRequestSettings(EmbeddedModelObject):
                 "requires_code_owner_review": OptionalS("require_code_owner_review", default=UNSET),
                 "requires_last_push_approval": OptionalS("require_last_push_approval", default=UNSET),
                 "requires_review_thread_resolution": OptionalS("required_review_thread_resolution", default=UNSET),
+                # GitHub omits the parameter if no team is required.
+                "required_reviewers": OptionalS("required_reviewers", default=[])
+                >> F(cls._required_reviewers_from_provider),
             }
         )
 
@@ -115,6 +223,25 @@ class PullRequestSettings(EmbeddedModelObject):
         ]:
             if key in mapping:
                 mapping.pop(key)
+
+        # The pull request rule is always sent as a whole, so omitting the parameter removes all required
+        # reviewers. It is only sent if there are any, to not depend on GitHub knowing the parameter otherwise.
+        required_reviewers = data.get("required_reviewers", UNSET)
+        if not is_set_and_present(required_reviewers) or len(required_reviewers) == 0:
+            mapping.pop("required_reviewers", None)
+        else:
+            transformed_reviewers = []
+            for entry in required_reviewers:
+                team_id = (await provider.rest_api.team.get_team_ids(entry["reviewer"][1:]))[0]
+                transformed_reviewers.append(
+                    {
+                        "file_patterns": entry["file_patterns"],
+                        "minimum_approvals": entry["minimum_approvals"],
+                        "reviewer": {"id": int(team_id), "type": "Team"},
+                    }
+                )
+
+            mapping["required_reviewers"] = K(transformed_reviewers)
 
         return mapping
 
@@ -427,6 +554,18 @@ class Ruleset(ModelObject, abc.ABC):
 
     _roles: ClassVar[dict[str, str]] = {"5": "RepositoryAdmin", "4": "Write", "2": "Maintain", "1": "OrganizationAdmin"}
     _inverted_roles: ClassVar[dict[str, str]] = {v: k for k, v in _roles.items()}
+    _bypass_modes: ClassVar[set[str]] = {"always", "pull_request", "exempt"}
+
+    @staticmethod
+    async def _get_custom_repository_role_id(org_id: str, role_name: str, provider: GitHubProvider) -> str:
+        for role in await provider.rest_api.org.get_custom_repository_roles(org_id):
+            if role["name"] == role_name:
+                return str(role["id"])
+
+        raise RuntimeError(
+            f"failed to resolve bypass actor '#{role_name}': neither a predefined role nor a custom repository role "
+            f"of organization '{org_id}' that otterdog is permitted to read"
+        )
 
     def validate(self, context: ValidationContext, parent_object: Any) -> None:
         org_settings = cast("GitHubOrganization", context.root_object).settings
@@ -518,6 +657,11 @@ class Ruleset(ModelObject, abc.ABC):
 
         if is_set_and_present(self.required_pull_request):
             self.required_pull_request.validate(context, parent_object)
+            self.required_pull_request.validate_required_reviewers(
+                context,
+                self.get_model_header(parent_object),
+                getattr(context.root_object, "github_id", None),
+            )
 
         if is_set_and_present(self.required_merge_queue):
             self.required_merge_queue.validate(context, parent_object)
@@ -603,6 +747,9 @@ class Ruleset(ModelObject, abc.ABC):
 
                 if actor_type == "RepositoryRole":
                     role = cls._roles.get(str(actor["actor_id"]), None)
+                    if role is None:
+                        # a custom repository role, its name is associated to the id while loading the rulesets.
+                        role = actor.get("role_name")
                     if role is None:
                         _logger.warning("fail to map repository role '%s', skipping", actor["actor_id"])
                         continue
@@ -744,9 +891,15 @@ class Ruleset(ModelObject, abc.ABC):
 
             for actor in bypass_actors:
                 if actor.startswith("#"):
-                    role, bypass_mode = extract_actor_and_bypass_mode(actor[1:])
+                    # the name of a custom repository role may contain a colon itself
+                    role, separator, bypass_mode = actor[1:].rpartition(":")
+                    if separator == "" or bypass_mode not in cls._bypass_modes:
+                        role, bypass_mode = actor[1:], "always"
                     actor_type = "RepositoryRole"
-                    actor_id = cls._inverted_roles[role]
+                    if role in cls._inverted_roles:
+                        actor_id = cls._inverted_roles[role]
+                    else:
+                        actor_id = await cls._get_custom_repository_role_id(org_id, role, provider)
                     if actor_id == "1":
                         actor_type = "OrganizationAdmin"
                 elif actor.startswith("@"):

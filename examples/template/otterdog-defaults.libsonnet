@@ -169,6 +169,7 @@ local newPullRequest() = {
   requires_last_push_approval: false,
   requires_review_thread_resolution: false,
   dismisses_stale_reviews: false,
+  required_reviewers: [],
 };
 
 # Function to create status checks with default settings.

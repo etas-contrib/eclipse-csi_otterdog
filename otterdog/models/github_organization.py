@@ -50,6 +50,7 @@ from otterdog.models.repo_variable import RepositoryVariable
 from otterdog.models.repo_webhook import RepositoryWebhook
 from otterdog.models.repo_workflow_settings import RepositoryWorkflowSettings
 from otterdog.models.repository import Repository
+from otterdog.models.ruleset import Ruleset
 from otterdog.models.team import Team
 from otterdog.models.team_sync import TeamSync
 from otterdog.utils import IndentingPrinter, associate_by_key, debug_times, is_set_and_present, jsonnet_evaluate_file
@@ -764,7 +765,21 @@ class GitHubOrganization:
         async def _load_rulesets() -> None:
             if jsonnet_config.default_org_ruleset_config is not None and org.settings.plan == "enterprise":
                 github_rulesets = await provider.get_org_rulesets(github_id)
+                if any(
+                    (rule.get("parameters") or {}).get("required_reviewers")
+                    for ruleset in github_rulesets
+                    for rule in ruleset.get("rules") or []
+                ):
+                    org_teams = {
+                        str(team["id"]): f"{github_id}/{team['slug']}"
+                        for team in await provider.get_org_teams(github_id)
+                    }
+                else:
+                    org_teams = {}
+
                 for ruleset in github_rulesets:
+                    await _associate_custom_repository_roles(ruleset, github_id, provider)
+                    _associate_required_reviewer_teams(ruleset, org_teams)
                     org.add_ruleset(OrganizationRuleset.from_provider_data(github_id, ruleset))
             else:
                 _logger.debug("not reading org secrets, no default config available")
@@ -798,6 +813,54 @@ class GitHubOrganization:
 
         await org.normalize_ruleset_app_slugs(provider)
         return org
+
+
+async def _associate_custom_repository_roles(
+    github_ruleset: dict[str, Any], github_id: str, provider: GitHubProvider
+) -> None:
+    """
+    Associates the name to the custom repository roles able to bypass a ruleset, GitHub only reports their id.
+
+    The custom repository roles are only retrieved if a ruleset refers to one.
+    """
+    custom_role_actors = [
+        actor
+        for actor in github_ruleset.get("bypass_actors") or []
+        if actor.get("actor_type") == "RepositoryRole" and str(actor.get("actor_id", 0)) not in Ruleset._roles
+    ]
+    if len(custom_role_actors) == 0:
+        return
+
+    custom_repository_roles = {
+        str(role["id"]): role["name"] for role in await provider.rest_api.org.get_custom_repository_roles(github_id)
+    }
+    for actor in custom_role_actors:
+        role_name = custom_repository_roles.get(str(actor.get("actor_id", 0)))
+        if role_name in Ruleset._inverted_roles:
+            # can not be told apart from the predefined role in a configuration
+            _logger.warning(
+                "custom repository role '%s' is named like a predefined bypass actor and can not be used as one",
+                role_name,
+            )
+        elif role_name is not None:
+            actor["role_name"] = role_name
+
+
+def _associate_required_reviewer_teams(github_ruleset: dict[str, Any], teams: dict[str, str]) -> None:
+    """
+    Associates the slug to the teams required as reviewers of a ruleset, GitHub only reports their id.
+
+    :param teams: the teams of the organization, mapping their id to '<organization>/<team-slug>'
+    """
+    for rule in github_ruleset.get("rules") or []:
+        if rule.get("type") != "pull_request":
+            continue
+
+        for required_reviewer in (rule.get("parameters") or {}).get("required_reviewers") or []:
+            reviewer = required_reviewer.get("reviewer", {})
+            reviewer_id = str(reviewer.get("id", 0))
+            if reviewer.get("type") == "Team" and reviewer_id in teams:
+                reviewer["team_slug"] = teams[reviewer_id]
 
 
 async def _process_single_repo(
@@ -851,6 +914,9 @@ async def _process_single_repo(
                     actor_id = str(actor.get("actor_id", 0))
                     if actor_id in teams:
                         actor["team_slug"] = teams[actor_id]
+
+            await _associate_custom_repository_roles(github_ruleset, github_id, gh_client)
+            _associate_required_reviewer_teams(github_ruleset, teams)
 
             repo.add_ruleset(RepositoryRuleset.from_provider_data(github_id, github_ruleset))
     else:

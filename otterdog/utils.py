@@ -102,6 +102,22 @@ class Change(Generic[T]):
     to_value: T | None
 
 
+def _canonical_key(item: Any) -> str:
+    """
+    A representation to compare and order elements that can not be ordered themselves, e.g. objects.
+
+    The order of lists nested in an element is kept, as it might be significant.
+    """
+    return json.dumps(item, sort_keys=True, default=str)
+
+
+def _is_different_list_ignoring_order(value: list[Any], other_value: list[Any]) -> bool:
+    try:
+        return sorted(value) != sorted(other_value)
+    except TypeError:
+        return sorted(map(_canonical_key, value)) != sorted(map(_canonical_key, other_value))
+
+
 def is_different_ignoring_order(value: Any, other_value: Any) -> bool:
     """
     Checks whether two values are considered to be equal.
@@ -109,12 +125,12 @@ def is_different_ignoring_order(value: Any, other_value: Any) -> bool:
     regardless or the order.
     """
     if isinstance(value, list) and isinstance(other_value, list):
-        return sorted(value) != sorted(other_value)
+        return _is_different_list_ignoring_order(value, other_value)
     elif isinstance(value, dict) and isinstance(other_value, dict):
         for key, item_value in value.items():
             other_item_value = other_value.get(key, None)
             if isinstance(item_value, list) and isinstance(other_item_value, list):
-                if sorted(item_value) != sorted(other_item_value):
+                if _is_different_list_ignoring_order(item_value, other_item_value):
                     return True
             else:
                 if item_value != other_item_value:
@@ -144,6 +160,10 @@ def patch_to_other(value: Any, other_value: Any) -> tuple[bool, Any]:
             else:
                 return True, diff
     elif isinstance(value, list):
+        if any(isinstance(x, dict | list) for x in [*value, *(other_value or [])]):
+            # elements that can neither be ordered nor hashed, e.g. objects
+            return _patch_list_of_objects_to_other(value, other_value)
+
         sorted_value_list = sorted(value)
 
         if other_value is None:
@@ -163,6 +183,23 @@ def patch_to_other(value: Any, other_value: Any) -> tuple[bool, Any]:
 
     # values are not different, no patch generated
     return False, None
+
+
+def _patch_list_of_objects_to_other(value: list[Any], other_value: list[Any] | None) -> tuple[bool, Any]:
+    sorted_value_list = sorted(value, key=_canonical_key)
+
+    if other_value is None:
+        return True, sorted_value_list
+
+    other_keys = {_canonical_key(x) for x in other_value}
+    diff = [x for x in sorted_value_list if _canonical_key(x) not in other_keys]
+
+    if len(diff) > 0:
+        return True, diff
+    elif len(sorted_value_list) != len(other_value):
+        return False, diff
+    else:
+        return False, None
 
 
 def _diff_list(list1: list[T], list2: list[T]) -> list[T]:
